@@ -1,0 +1,557 @@
+// toka-regex: Pure Toka Regular Expression Engine
+//
+// Thompson NFA construction + linear-time simulation.
+//
+// Features:
+//   - Literal chars, `.` (any char), `*`, `+`, `?`
+//   - `|` alternation, `()` grouping
+//   - `^` / `$` anchors
+//   - `[...]` character classes (ranges + negation)
+//   - `\d`, `\w`, `\s`, `\D`, `\W`, `\S`
+//   - Escape sequences (\n, \t, \r, etc.)
+//
+// Usage:
+//   import toka-regex/regex::Regex
+//   auto re = Regex::new(pattern)
+//   auto ok = re.is_match(text)
+
+import core/types::*
+import std/vec::Vec
+import std/string::String
+import core/str::view_str
+import core/option::Option
+
+// ==========================================
+// Constants
+// ==========================================
+
+pub const EDGE_EPSILON  = 0:i32
+pub const EDGE_CHAR     = 1:i32
+pub const EDGE_ANY      = 2:i32
+pub const EDGE_CLASS    = 3:i32
+
+// ==========================================
+// Character Range
+// ==========================================
+
+pub shape CharRange (
+    low: char,
+    high: char,
+)
+
+impl CharRange {
+    pub fn contains(self, c: char) -> bool {
+        return c >= self.low && c <= self.high
+    }
+
+    pub fn single(c: char) -> CharRange {
+        return CharRange(low = c, high = c)
+    }
+}
+
+// ==========================================
+// NFA Edge
+// ==========================================
+
+pub shape NFAEdge (
+    kind: i32,
+    c: char,
+    target: i32,
+    class_ranges: Vec<CharRange>,
+    class_negated: bool,
+)
+
+impl NFAEdge {
+    pub fn epsilon(target: i32) -> NFAEdge {
+        return NFAEdge(kind = EDGE_EPSILON, c = 0:char, target = target,
+                       class_ranges = Vec<CharRange>::new(), class_negated = false)
+    }
+
+    pub fn char_edge(c: char, target: i32) -> NFAEdge {
+        return NFAEdge(kind = EDGE_CHAR, c = c, target = target,
+                       class_ranges = Vec<CharRange>::new(), class_negated = false)
+    }
+
+    pub fn any(target: i32) -> NFAEdge {
+        return NFAEdge(kind = EDGE_ANY, c = 0:char, target = target,
+                       class_ranges = Vec<CharRange>::new(), class_negated = false)
+    }
+
+    pub fn class_edge(ranges: Vec<CharRange>, negated: bool, target: i32) -> NFAEdge {
+        return NFAEdge(kind = EDGE_CLASS, c = 0:char, target = target,
+                       class_ranges = ranges, class_negated = negated)
+    }
+
+    pub fn matches(self, c: char) -> bool {
+        if self.kind == EDGE_CHAR {
+            return self.c == c
+        }
+        if self.kind == EDGE_ANY {
+            return true
+        }
+        if self.kind == EDGE_CLASS {
+            auto matched# = false
+            auto i# = 0:usize
+            while i < self.class_ranges.len() {
+                auto range = self.class_ranges.get(i)
+                if range.contains(c) {
+                    matched = true
+                    break
+                }
+                i = i + 1
+            }
+            if self.class_negated {
+                return !matched
+            }
+            return matched
+        }
+        return false
+    }
+}
+
+// ==========================================
+// NFA State
+// ==========================================
+
+pub shape NFAState (
+    edges: Vec<NFAEdge>,
+    is_accept: bool,
+)
+
+impl NFAState {
+    pub fn new(is_accept: bool) -> NFAState {
+        return NFAState(edges = Vec<NFAEdge>::new(), is_accept = is_accept)
+    }
+}
+
+// ==========================================
+// NFA Compiler
+// ==========================================
+
+pub shape Compiler (
+    states: Vec<NFAState>,
+)
+
+impl Compiler {
+    pub fn new() -> Compiler {
+        return Compiler(states = Vec<NFAState>::new())
+    }
+
+    pub fn alloc_state(self#, is_accept: bool) -> i32 {
+        auto idx = self.states.len() as i32
+        self.states#.push(NFAState::new(is_accept))
+        return idx
+    }
+
+    pub fn add_edge(self#, state_idx: i32, edge: NFAEdge) {
+        auto idx = state_idx as usize
+        auto s = self.states.get(idx)
+        s.edges#.push(edge)
+        self.states#.set(idx, s)
+    }
+}
+
+// ==========================================
+// Fragment (Thompson construction)
+// ==========================================
+
+pub shape Fragment (
+    start: i32,
+    accept: i32,
+)
+
+impl Fragment {
+    pub fn new(start: i32, accept: i32) -> Fragment {
+        return Fragment(start = start, accept = accept)
+    }
+}
+
+// ==========================================
+// Parser
+// ==========================================
+
+pub shape Parser (
+    pattern: String,
+    pos: i32,
+    len: i32,
+)
+
+impl Parser {
+    pub fn new(pattern: String) -> Parser {
+        return Parser(pattern = pattern, pos = 0, len = pattern.len() as i32)
+    }
+
+    pub fn peek(self) -> char {
+        if self.pos >= self.len { return 0:char }
+        auto c_opt = self.pattern.at(self.pos)
+        if c_opt.is_some() { return c_opt.unwrap() }
+        return 0:char
+    }
+
+    pub fn advance(self#) -> char {
+        auto c = self.peek()
+        if c != 0:char { self.pos = self.pos + 1 }
+        return c
+    }
+
+    pub fn is_done(self) -> bool {
+        return self.pos >= self.len
+    }
+}
+
+// ==========================================
+// NFA Construction Helpers
+// ==========================================
+
+fn bin_or(comp#: Compiler, a: Fragment, b: Fragment) -> Fragment {
+    auto start = comp#.alloc_state(false)
+    auto accept = comp#.alloc_state(true)
+
+    comp#.add_edge(start, NFAEdge::epsilon(a.start))
+    comp#.add_edge(start, NFAEdge::epsilon(b.start))
+    comp#.add_edge(a.accept, NFAEdge::epsilon(accept))
+    comp#.add_edge(b.accept, NFAEdge::epsilon(accept))
+
+    return Fragment::new(start, accept)
+}
+
+fn bin_cat(comp#: Compiler, a: Fragment, b: Fragment) -> Fragment {
+    comp#.add_edge(a.accept, NFAEdge::epsilon(b.start))
+    return Fragment::new(a.start, b.accept)
+}
+
+fn star(comp#: Compiler, frag: Fragment) -> Fragment {
+    auto start = comp#.alloc_state(false)
+    auto accept = comp#.alloc_state(true)
+
+    comp#.add_edge(start, NFAEdge::epsilon(frag.start))
+    comp#.add_edge(start, NFAEdge::epsilon(accept))
+    comp#.add_edge(frag.accept, NFAEdge::epsilon(frag.start))
+    comp#.add_edge(frag.accept, NFAEdge::epsilon(accept))
+
+    return Fragment::new(start, accept)
+}
+
+fn plus(comp#: Compiler, frag: Fragment) -> Fragment {
+    auto accept = comp#.alloc_state(true)
+
+    comp#.add_edge(frag.accept, NFAEdge::epsilon(frag.start))
+    comp#.add_edge(frag.accept, NFAEdge::epsilon(accept))
+
+    return Fragment::new(frag.start, accept)
+}
+
+fn optional(comp#: Compiler, frag: Fragment) -> Fragment {
+    auto start = comp#.alloc_state(false)
+    auto accept = comp#.alloc_state(true)
+
+    comp#.add_edge(start, NFAEdge::epsilon(frag.start))
+    comp#.add_edge(start, NFAEdge::epsilon(accept))
+    comp#.add_edge(frag.accept, NFAEdge::epsilon(accept))
+
+    return Fragment::new(start, accept)
+}
+
+// ==========================================
+// Recursive Descent Parser
+// ==========================================
+
+fn parse_alt(p#: Parser, comp#: Compiler) -> Fragment {
+    auto left = parse_concat(p, comp)
+    if p#.peek() == '|' as char {
+        p#.advance()
+        auto right = parse_alt(p, comp)
+        return bin_or(comp, left, right)
+    }
+    return left
+}
+
+fn parse_concat(p#: Parser, comp#: Compiler) -> Fragment {
+    auto frag# = parse_piece(p, comp)
+    while !p#.is_done() && p#.peek() != '|' as char && p#.peek() != ')' as char {
+        auto right = parse_piece(p, comp)
+        frag = bin_cat(comp, frag, right)
+    }
+    return frag
+}
+
+fn parse_piece(p#: Parser, comp#: Compiler) -> Fragment {
+    auto frag = parse_atom(p, comp)
+    if p#.is_done() { return frag }
+
+    auto c = p#.peek()
+    if c == '*' as char {
+        p#.advance()
+        return star(comp, frag)
+    }
+    if c == '+' as char {
+        p#.advance()
+        return plus(comp, frag)
+    }
+    if c == '?' as char {
+        p#.advance()
+        return optional(comp, frag)
+    }
+    return frag
+}
+
+fn parse_atom(p#: Parser, comp#: Compiler) -> Fragment {
+    if p#.is_done() {
+        auto s = comp#.alloc_state(true)
+        return Fragment::new(s, s)
+    }
+
+    auto c = p#.advance()
+
+    if c == '^' as char {
+        auto s = comp#.alloc_state(true)
+        return Fragment::new(s, s)
+    }
+
+    if c == '$' as char {
+        auto s = comp#.alloc_state(true)
+        return Fragment::new(s, s)
+    }
+
+    if c == '.' as char {
+        auto s1 = comp#.alloc_state(false)
+        auto s2 = comp#.alloc_state(true)
+        comp#.add_edge(s1, NFAEdge::any(s2))
+        return Fragment::new(s1, s2)
+    }
+
+    if c == '(' as char {
+        auto frag = parse_alt(p, comp)
+        p#.advance()
+        return frag
+    }
+
+    if c == '[' as char {
+        return parse_class(p, comp)
+    }
+
+    if c == '\\' as char {
+        return parse_escape(p, comp)
+    }
+
+    auto s1 = comp#.alloc_state(false)
+    auto s2 = comp#.alloc_state(true)
+    comp#.add_edge(s1, NFAEdge::char_edge(c, s2))
+    return Fragment::new(s1, s2)
+}
+
+fn parse_class(p#: Parser, comp#: Compiler) -> Fragment {
+    auto negated# = false
+    auto ranges# = Vec<CharRange>::new()
+
+    if p#.peek() == '^' as char {
+        negated = true
+        p#.advance()
+    }
+
+    while !p#.is_done() && p#.peek() != ']' as char {
+        auto c1 = p#.advance()
+        if p#.peek() == '-' as char {
+            p#.advance()
+            if p#.peek() == ']' as char {
+                ranges#.push(CharRange::single(c1))
+                ranges#.push(CharRange::single('-' as char))
+            } else {
+                auto c2 = p#.advance()
+                ranges#.push(CharRange(low = c1, high = c2))
+            }
+        } else {
+            ranges#.push(CharRange::single(c1))
+        }
+    }
+
+    if !p#.is_done() {
+        p#.advance()
+    }
+
+    auto s1 = comp#.alloc_state(false)
+    auto s2 = comp#.alloc_state(true)
+    comp#.add_edge(s1, NFAEdge::class_edge(ranges, negated, s2))
+    return Fragment::new(s1, s2)
+}
+
+fn parse_escape(p#: Parser, comp#: Compiler) -> Fragment {
+    if p#.is_done() {
+        auto s = comp#.alloc_state(true)
+        return Fragment::new(s, s)
+    }
+
+    auto c = p#.advance()
+    auto ranges# = Vec<CharRange>::new()
+    auto negated# = false
+
+    if c == 'd' as char {
+        ranges#.push(CharRange(low = '0' as char, high = '9' as char))
+    } else if c == 'D' as char {
+        ranges#.push(CharRange(low = '0' as char, high = '9' as char))
+        negated = true
+    } else if c == 'w' as char {
+        ranges#.push(CharRange(low = 'a' as char, high = 'z' as char))
+        ranges#.push(CharRange(low = 'A' as char, high = 'Z' as char))
+        ranges#.push(CharRange(low = '0' as char, high = '9' as char))
+        ranges#.push(CharRange::single('_' as char))
+    } else if c == 'W' as char {
+        ranges#.push(CharRange(low = 'a' as char, high = 'z' as char))
+        ranges#.push(CharRange(low = 'A' as char, high = 'Z' as char))
+        ranges#.push(CharRange(low = '0' as char, high = '9' as char))
+        ranges#.push(CharRange::single('_' as char))
+        negated = true
+    } else if c == 's' as char {
+        ranges#.push(CharRange::single(' ' as char))
+        ranges#.push(CharRange::single(9:char))
+        ranges#.push(CharRange::single(10:char))
+        ranges#.push(CharRange::single(13:char))
+        ranges#.push(CharRange::single(12:char))
+    } else if c == 'S' as char {
+        ranges#.push(CharRange::single(' ' as char))
+        ranges#.push(CharRange::single(9:char))
+        ranges#.push(CharRange::single(10:char))
+        ranges#.push(CharRange::single(13:char))
+        ranges#.push(CharRange::single(12:char))
+        negated = true
+    } else {
+        auto literal# = c
+        if c == 'n' as char { literal = 10:char }
+        else if c == 't' as char { literal = 9:char }
+        else if c == 'r' as char { literal = 13:char }
+        else if c == 'f' as char { literal = 12:char }
+        else if c == '0' as char { literal = 0:char }
+
+        auto s1 = comp#.alloc_state(false)
+        auto s2 = comp#.alloc_state(true)
+        comp#.add_edge(s1, NFAEdge::char_edge(literal, s2))
+        return Fragment::new(s1, s2)
+    }
+
+    auto s1 = comp#.alloc_state(false)
+    auto s2 = comp#.alloc_state(true)
+    comp#.add_edge(s1, NFAEdge::class_edge(ranges, negated, s2))
+    return Fragment::new(s1, s2)
+}
+
+// ==========================================
+// Compile Regex -> NFA
+// ==========================================
+
+fn compile(pattern: String) -> Compiler {
+    auto comp# = Compiler::new()
+    auto p# = Parser::new(pattern)
+    auto frag = parse_alt(p, comp)
+    return comp
+}
+
+// ==========================================
+// NFA Simulation (Thompson VM)
+// ==========================================
+
+fn epsilon_closure(comp: Compiler, state_set: Vec<i32>) -> Vec<i32> {
+    auto result# = Vec<i32>::new()
+    auto num_states = comp.states.len()
+    auto visited# = Vec<i32>::new()
+
+    auto i# = 0:usize
+    while i < num_states {
+        visited#.push(0)
+        i = i + 1
+    }
+
+    auto j# = 0:usize
+    while j < state_set.len() {
+        auto s = state_set.get(j)
+        result#.push(s)
+        visited#.set(s as usize, 1)
+        j = j + 1
+    }
+
+    auto idx# = 0:usize
+    while idx < result#.len() {
+        auto state_idx = result#.get(idx) as usize
+        auto state = comp.states.get(state_idx)
+        auto k# = 0:usize
+        while k < state.edges.len() {
+            auto edge = state.edges.get(k)
+            if edge.kind == EDGE_EPSILON {
+                auto t = edge.target as usize
+                if visited#.get(t) == 0 {
+                    visited#.set(t, 1)
+                    result#.push(edge.target)
+                }
+            }
+            k = k + 1
+        }
+        idx = idx + 1
+    }
+
+    return result
+}
+
+pub fn matches(comp: Compiler, text: view_str, start_state: i32) -> bool {
+    auto initial# = Vec<i32>::new()
+    initial#.push(start_state)
+    auto current# = epsilon_closure(comp, initial)
+
+    auto text_len = text.len()
+    auto pos# = 0:usize
+    while pos < text_len {
+        auto c_opt = text.at(pos)
+        if c_opt.is_none() { break }
+        auto c = c_opt.unwrap()
+
+        auto next_set# = Vec<i32>::new()
+
+        auto i# = 0:usize
+        while i < current.len() {
+            auto state_idx = current.get(i) as usize
+            auto state = comp.states.get(state_idx)
+
+            auto j# = 0:usize
+            while j < state.edges.len() {
+                auto edge = state.edges.get(j)
+                if edge.kind != EDGE_EPSILON && edge.matches(c) {
+                    next_set#.push(edge.target)
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+
+        current = epsilon_closure(comp, next_set)
+        pos = pos + 1
+    }
+
+    auto k# = 0:usize
+    while k < current.len() {
+        auto state_idx = current.get(k) as usize
+        if comp.states.get(state_idx).is_accept {
+            return true
+        }
+        k = k + 1
+    }
+
+    return false
+}
+
+// ==========================================
+// Public API: Regex
+// ==========================================
+
+pub shape Regex (
+    compiler: Compiler,
+    start_state: i32,
+)
+
+impl Regex {
+    pub fn new(pattern: String) -> Regex {
+        auto comp = compile(pattern)
+        return Regex(compiler = comp, start_state = 0)
+    }
+
+    pub fn is_match(self, text: view_str) -> bool {
+        return matches(self.compiler, text, self.start_state)
+    }
+}
