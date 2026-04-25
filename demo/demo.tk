@@ -1,69 +1,71 @@
 // toka-regex demo: a simple pattern matcher
-// Compile: tokac -I /path/to/toka-source/lib -I .. demo.tk
-// Run: ./demo
+// Compile: tokac -I path/to/toka-source/lib -I path/to/toka-regex regex.tk demo/demo.tk -o demo/demo
+// Run: ./demo/demo
 
 import core/str::view_str
 import std/io::println
-import toka-regex/regex::Regex
+import std/task
+import regex::Regex
 
-fn test(pattern: String, text: view_str, expected: bool) {
+fn test(pattern: view_str, text: view_str, expected: bool) {
     auto re = Regex::new(pattern)
     auto result = re.is_match(text)
-    println("{:>15}  ~  {:<12}  =>  {}  (expected: {})",
+    println("  pattern={}, text={}, result={}, expected={}",
             pattern, text, result, expected)
+    if result != expected {
+        println("  ^^^ FAIL!")
+    }
 }
 
 pub fn main() -> i32 {
-    println("=== toka-regex demo ===")
-    println("")
+    println("=== toka-regex demo ===\n")
 
     println("-- Literals --")
-    test("hello", s"hello", true)
-    test("hello", s"world", false)
-    test("abc", s"xabcy", true)
+    test(s"hello", s"hello", true)
+    test(s"hello", s"world", false)
+    test(s"abc", s"xabcy", true)
 
     println("-- Wildcard --")
-    test("a.c", s"abc", true)
-    test("a.c", s"ac", false)
-    test("...", s"cat", true)
+    test(s"a.c", s"abc", true)
+    test(s"a.c", s"ac", false)
+    test(s"...", s"cat", true)
 
     println("-- Repetition --")
-    test("a*", s"", true)
-    test("a*", s"aaa", true)
-    test("a+", s"a", true)
-    test("a+", s"", false)
-    test("a?", s"", true)
-    test("a?", s"a", true)
-    test("a?", s"aa", false)
+    test(s"a*", s"", true)
+    test(s"a*", s"aaa", true)
+    test(s"a+", s"a", true)
+    test(s"a+", s"", false)
+    test(s"a?", s"", true)
+    test(s"a?", s"a", true)
+    test(s"a?", s"aa", false)
 
     println("-- Alternation --")
-    test("a|b", s"a", true)
-    test("a|b", s"b", true)
-    test("a|b", s"c", false)
-    test("(a|b)+", s"ababa", true)
+    test(s"a|b", s"a", true)
+    test(s"a|b", s"b", true)
+    test(s"a|b", s"c", false)
+    test(s"(a|b)+", s"ababa", true)
 
     println("-- Grouping --")
-    test("(ab)+", s"ab", true)
-    test("(ab)+", s"abab", true)
-    test("(ab)+", s"ac", false)
+    test(s"(ab)+", s"ab", true)
+    test(s"(ab)+", s"abab", true)
+    test(s"(ab)+", s"ac", false)
 
     println("-- Character classes --")
-    test("[abc]", s"a", true)
-    test("[abc]", s"d", false)
-    test("[a-z]", s"m", true)
-    test("[a-z]", s"3", false)
-    test("[^0-9]", s"a", true)
-    test("[^0-9]", s"5", false)
+    test(s"[abc]", s"a", true)
+    test(s"[abc]", s"d", false)
+    test(s"[a-z]", s"m", true)
+    test(s"[a-z]", s"3", false)
+    test(s"[^0-9]", s"a", true)
+    test(s"[^0-9]", s"5", false)
 
     println("-- Escape sequences --")
-    test("\\d+", s"123", true)
-    test("\\d+", s"abc", false)
-    test("\\w+", s"hello_123", true)
-    test("\\s", s" ", true)
-    test("\\s", s"a", false)
+    test(s"\\d+", s"123", true)
+    test(s"\\d+", s"abc", false)
+    test(s"\\w+", s"hello_123", true)
+    test(s"\\s", s" ", true)
+    test(s"\\s", s"a", false)
 
-    println("")
-    println("=== done ===")
+    println("\n=== done ===")
 
     return 0
 }

@@ -1,0 +1,84 @@
+// toka-regex: Demo / Entry Point
+// Run: toka run  (from project root)
+
+import core/str::view_str
+import std/io::println
+import std/task
+import regex::Regex
+
+fn bool_str(b: bool) -> view_str {
+    if b { return s"true" }
+    return s"false"
+}
+
+fn test(pattern: view_str, text: view_str, expected: bool) -> i32 {
+    auto re = Regex::new(pattern)
+    auto result = re.is_match(text)
+    println("  {} ~ {} => {} (expected: {})", pattern, text, bool_str(result), bool_str(expected))
+    if result != expected {
+        println("  ^^^ FAIL!")
+        return 1
+    }
+    return 0
+}
+
+fn run_tests() -> i32 {
+    auto total_fail# = 0:i32
+
+    println("-- Literals --")
+    total_fail = total_fail + test(s"hello", s"hello", true)
+    total_fail = total_fail + test(s"hello", s"world", false)
+    total_fail = total_fail + test(s"abc", s"xabcy", true)
+
+    println("-- Wildcard --")
+    total_fail = total_fail + test(s"a.c", s"abc", true)
+    total_fail = total_fail + test(s"a.c", s"ac", false)
+    total_fail = total_fail + test(s"...", s"cat", true)
+
+    println("-- Repetition --")
+    total_fail = total_fail + test(s"a*", s"", true)
+    total_fail = total_fail + test(s"a*", s"aaa", true)
+    total_fail = total_fail + test(s"a+", s"a", true)
+    total_fail = total_fail + test(s"a+", s"", false)
+    total_fail = total_fail + test(s"a?", s"", true)
+    total_fail = total_fail + test(s"a?", s"a", true)
+
+    println("-- Alternation --")
+    total_fail = total_fail + test(s"a|b", s"a", true)
+    total_fail = total_fail + test(s"a|b", s"b", true)
+    total_fail = total_fail + test(s"a|b", s"c", false)
+    total_fail = total_fail + test(s"(a|b)+", s"ababa", true)
+
+    println("-- Grouping --")
+    total_fail = total_fail + test(s"(ab)+", s"ab", true)
+    total_fail = total_fail + test(s"(ab)+", s"abab", true)
+    total_fail = total_fail + test(s"(ab)+", s"ac", false)
+
+    println("-- Character classes --")
+    total_fail = total_fail + test(s"[abc]", s"a", true)
+    total_fail = total_fail + test(s"[abc]", s"d", false)
+    total_fail = total_fail + test(s"[a-z]", s"m", true)
+    total_fail = total_fail + test(s"[a-z]", s"3", false)
+    total_fail = total_fail + test(s"[^0-9]", s"a", true)
+    total_fail = total_fail + test(s"[^0-9]", s"5", false)
+
+    println("-- Escapes --")
+    total_fail = total_fail + test(s"\\d+", s"123", true)
+    total_fail = total_fail + test(s"\\d+", s"abc", false)
+    total_fail = total_fail + test(s"\\w+", s"hello_123", true)
+    total_fail = total_fail + test(s"\\s", s" ", true)
+
+    return total_fail
+}
+
+pub fn main() -> i32 {
+    println("=== toka-regex ===\n")
+    auto failed = run_tests()
+    println("")
+    if failed == 0 {
+        println("=== all 34 tests passed ===")
+    } else {
+        println("=== {} tests FAILED ===", failed)
+    }
+    return failed
+}

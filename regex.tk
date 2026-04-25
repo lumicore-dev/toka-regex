@@ -171,13 +171,13 @@ impl Fragment {
 // ==========================================
 
 pub shape Parser (
-    pattern: String,
+    pattern: view_str,
     pos: i32,
     len: i32,
 )
 
 impl Parser {
-    pub fn new(pattern: String) -> Parser {
+    pub fn new(pattern: view_str) -> Parser {
         return Parser(pattern = pattern, pos = 0, len = pattern.len() as i32)
     }
 
@@ -438,7 +438,7 @@ fn parse_escape(p#: Parser, comp#: Compiler) -> Fragment {
 // Compile Regex -> NFA
 // ==========================================
 
-fn compile(pattern: String) -> Compiler {
+fn compile(pattern: view_str) -> Compiler {
     auto comp# = Compiler::new()
     auto p# = Parser::new(pattern)
     auto frag = parse_alt(p, comp)
@@ -546,7 +546,7 @@ pub shape Regex (
 )
 
 impl Regex {
-    pub fn new(pattern: String) -> Regex {
+    pub fn new(pattern: view_str) -> Regex {
         auto comp = compile(pattern)
         return Regex(compiler = comp, start_state = 0)
     }
