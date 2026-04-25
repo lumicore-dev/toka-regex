@@ -1,0 +1,69 @@
+// toka-regex demo: a simple pattern matcher
+// Compile: tokac -I /path/to/toka-source/lib -I .. demo.tk
+// Run: ./demo
+
+import core/str::view_str
+import std/io::println
+import toka-regex/regex::Regex
+
+fn test(pattern: String, text: view_str, expected: bool) {
+    auto re = Regex::new(pattern)
+    auto result = re.is_match(text)
+    println("{:>15}  ~  {:<12}  =>  {}  (expected: {})",
+            pattern, text, result, expected)
+}
+
+pub fn main() -> i32 {
+    println("=== toka-regex demo ===")
+    println("")
+
+    println("-- Literals --")
+    test("hello", s"hello", true)
+    test("hello", s"world", false)
+    test("abc", s"xabcy", true)
+
+    println("-- Wildcard --")
+    test("a.c", s"abc", true)
+    test("a.c", s"ac", false)
+    test("...", s"cat", true)
+
+    println("-- Repetition --")
+    test("a*", s"", true)
+    test("a*", s"aaa", true)
+    test("a+", s"a", true)
+    test("a+", s"", false)
+    test("a?", s"", true)
+    test("a?", s"a", true)
+    test("a?", s"aa", false)
+
+    println("-- Alternation --")
+    test("a|b", s"a", true)
+    test("a|b", s"b", true)
+    test("a|b", s"c", false)
+    test("(a|b)+", s"ababa", true)
+
+    println("-- Grouping --")
+    test("(ab)+", s"ab", true)
+    test("(ab)+", s"abab", true)
+    test("(ab)+", s"ac", false)
+
+    println("-- Character classes --")
+    test("[abc]", s"a", true)
+    test("[abc]", s"d", false)
+    test("[a-z]", s"m", true)
+    test("[a-z]", s"3", false)
+    test("[^0-9]", s"a", true)
+    test("[^0-9]", s"5", false)
+
+    println("-- Escape sequences --")
+    test("\\d+", s"123", true)
+    test("\\d+", s"abc", false)
+    test("\\w+", s"hello_123", true)
+    test("\\s", s" ", true)
+    test("\\s", s"a", false)
+
+    println("")
+    println("=== done ===")
+
+    return 0
+}
