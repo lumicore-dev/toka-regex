@@ -1,19 +1,21 @@
 // toka-regex: Pure Toka Regular Expression Engine
 //
 // Thompson NFA construction + linear-time simulation.
+// [Workaround] No Fragment shape; Parser uses usize for pos/len
+// to avoid tokac v0.9.6 LLVM IR type mismatch on view_str.at(i32)
+//
+// [Workaround] Vec<CharRange> in nested NFAEdge reads empty at runtime
+// in tokac v0.9.6.  u64 bit shifts also broken.  Use direct i32
+// range slots (r0_lo/hi .. r3_lo/hi) instead of Vec or bitset.
 //
 // Features:
 //   - Literal chars, `.` (any char), `*`, `+`, `?`
 //   - `|` alternation, `()` grouping
-//   - `^` / `$` anchors
+//   - `^` / `$` anchors (no-op yet)
 //   - `[...]` character classes (ranges + negation)
 //   - `\d`, `\w`, `\s`, `\D`, `\W`, `\S`
 //   - Escape sequences (\n, \t, \r, etc.)
-//
-// Usage:
-//   import toka-regex/regex::Regex
-//   auto re = Regex::new(pattern)
-//   auto ok = re.is_match(text)
+//   - Substring search: is_match tries each starting position
 
 import core/types::*
 import std/vec::Vec
@@ -30,24 +32,8 @@ pub const EDGE_CHAR     = 1:i32
 pub const EDGE_ANY      = 2:i32
 pub const EDGE_CLASS    = 3:i32
 
-// ==========================================
-// Character Range
-// ==========================================
-
-pub shape CharRange (
-    low: char,
-    high: char,
-)
-
-impl CharRange {
-    pub fn contains(self, c: char) -> bool {
-        return c >= self.low && c <= self.high
-    }
-
-    pub fn single(c: char) -> CharRange {
-        return CharRange(low = c, high = c)
-    }
-}
+// Sentinel for unused char class range slots
+pub const CLASS_EMPTY = -1:i32
 
 // ==========================================
 // NFA Edge
@@ -57,29 +43,60 @@ pub shape NFAEdge (
     kind: i32,
     c: char,
     target: i32,
-    class_ranges: Vec<CharRange>,
+    r0_lo: i32, r0_hi: i32,
+    r1_lo: i32, r1_hi: i32,
+    r2_lo: i32, r2_hi: i32,
+    r3_lo: i32, r3_hi: i32,
     class_negated: bool,
 )
 
 impl NFAEdge {
     pub fn epsilon(target: i32) -> NFAEdge {
         return NFAEdge(kind = EDGE_EPSILON, c = 0:char, target = target,
-                       class_ranges = Vec<CharRange>::new(), class_negated = false)
+                       r0_lo = CLASS_EMPTY, r0_hi = CLASS_EMPTY,
+                       r1_lo = CLASS_EMPTY, r1_hi = CLASS_EMPTY,
+                       r2_lo = CLASS_EMPTY, r2_hi = CLASS_EMPTY,
+                       r3_lo = CLASS_EMPTY, r3_hi = CLASS_EMPTY,
+                       class_negated = false)
     }
 
     pub fn char_edge(c: char, target: i32) -> NFAEdge {
         return NFAEdge(kind = EDGE_CHAR, c = c, target = target,
-                       class_ranges = Vec<CharRange>::new(), class_negated = false)
+                       r0_lo = CLASS_EMPTY, r0_hi = CLASS_EMPTY,
+                       r1_lo = CLASS_EMPTY, r1_hi = CLASS_EMPTY,
+                       r2_lo = CLASS_EMPTY, r2_hi = CLASS_EMPTY,
+                       r3_lo = CLASS_EMPTY, r3_hi = CLASS_EMPTY,
+                       class_negated = false)
     }
 
     pub fn any(target: i32) -> NFAEdge {
         return NFAEdge(kind = EDGE_ANY, c = 0:char, target = target,
-                       class_ranges = Vec<CharRange>::new(), class_negated = false)
+                       r0_lo = CLASS_EMPTY, r0_hi = CLASS_EMPTY,
+                       r1_lo = CLASS_EMPTY, r1_hi = CLASS_EMPTY,
+                       r2_lo = CLASS_EMPTY, r2_hi = CLASS_EMPTY,
+                       r3_lo = CLASS_EMPTY, r3_hi = CLASS_EMPTY,
+                       class_negated = false)
     }
 
-    pub fn class_edge(ranges: Vec<CharRange>, negated: bool, target: i32) -> NFAEdge {
+    pub fn class_edge(
+        r0l: i32, r0h: i32, r1l: i32, r1h: i32,
+        r2l: i32, r2h: i32, r3l: i32, r3h: i32,
+        negated: bool, target: i32
+    ) -> NFAEdge {
         return NFAEdge(kind = EDGE_CLASS, c = 0:char, target = target,
-                       class_ranges = ranges, class_negated = negated)
+                       r0_lo = r0l, r0_hi = r0h,
+                       r1_lo = r1l, r1_hi = r1h,
+                       r2_lo = r2l, r2_hi = r2h,
+                       r3_lo = r3l, r3_hi = r3h,
+                       class_negated = negated)
+    }
+
+    fn in_any_range(self, ci: i32) -> bool {
+        if self.r0_lo != CLASS_EMPTY && ci >= self.r0_lo && ci <= self.r0_hi { return true }
+        if self.r1_lo != CLASS_EMPTY && ci >= self.r1_lo && ci <= self.r1_hi { return true }
+        if self.r2_lo != CLASS_EMPTY && ci >= self.r2_lo && ci <= self.r2_hi { return true }
+        if self.r3_lo != CLASS_EMPTY && ci >= self.r3_lo && ci <= self.r3_hi { return true }
+        return false
     }
 
     pub fn matches(self, c: char) -> bool {
@@ -90,20 +107,11 @@ impl NFAEdge {
             return true
         }
         if self.kind == EDGE_CLASS {
-            auto matched# = false
-            auto i# = 0:usize
-            while i < self.class_ranges.len() {
-                auto range = self.class_ranges.get(i)
-                if range.contains(c) {
-                    matched = true
-                    break
-                }
-                i = i + 1
-            }
+            auto in_class = self.in_any_range(c as i32)
             if self.class_negated {
-                return !matched
+                return !in_class
             }
-            return matched
+            return in_class
         }
         return false
     }
@@ -115,12 +123,11 @@ impl NFAEdge {
 
 pub shape NFAState (
     edges: Vec<NFAEdge>,
-    is_accept: bool,
 )
 
 impl NFAState {
-    pub fn new(is_accept: bool) -> NFAState {
-        return NFAState(edges = Vec<NFAEdge>::new(), is_accept = is_accept)
+    pub fn new() -> NFAState {
+        return NFAState(edges = Vec<NFAEdge>::new())
     }
 }
 
@@ -130,16 +137,18 @@ impl NFAState {
 
 pub shape Compiler (
     states: Vec<NFAState>,
+    rstart: i32,
+    racc: i32,
 )
 
 impl Compiler {
     pub fn new() -> Compiler {
-        return Compiler(states = Vec<NFAState>::new())
+        return Compiler(states = Vec<NFAState>::new(), rstart = 0, racc = 0)
     }
 
-    pub fn alloc_state(self#, is_accept: bool) -> i32 {
+    pub fn alloc_state(self#) -> i32 {
         auto idx = self.states.len() as i32
-        self.states#.push(NFAState::new(is_accept))
+        self.states#.push(NFAState::new())
         return idx
     }
 
@@ -149,20 +158,10 @@ impl Compiler {
         s.edges#.push(edge)
         self.states#.set(idx, s)
     }
-}
 
-// ==========================================
-// Fragment (Thompson construction)
-// ==========================================
-
-pub shape Fragment (
-    start: i32,
-    accept: i32,
-)
-
-impl Fragment {
-    pub fn new(start: i32, accept: i32) -> Fragment {
-        return Fragment(start = start, accept = accept)
+    pub fn set_result(self#, s: i32, a: i32) {
+        self.rstart = s
+        self.racc = a
     }
 }
 
@@ -172,13 +171,13 @@ impl Fragment {
 
 pub shape Parser (
     pattern: view_str,
-    pos: i32,
-    len: i32,
+    pos: usize,
+    len: usize,
 )
 
 impl Parser {
     pub fn new(pattern: view_str) -> Parser {
-        return Parser(pattern = pattern, pos = 0, len = pattern.len() as i32)
+        return Parser(pattern = pattern, pos = 0, len = pattern.len())
     }
 
     pub fn peek(self) -> char {
@@ -203,146 +202,210 @@ impl Parser {
 // NFA Construction Helpers
 // ==========================================
 
-fn bin_or(comp#: Compiler, a: Fragment, b: Fragment) -> Fragment {
-    auto start = comp#.alloc_state(false)
-    auto accept = comp#.alloc_state(true)
-
-    comp#.add_edge(start, NFAEdge::epsilon(a.start))
-    comp#.add_edge(start, NFAEdge::epsilon(b.start))
-    comp#.add_edge(a.accept, NFAEdge::epsilon(accept))
-    comp#.add_edge(b.accept, NFAEdge::epsilon(accept))
-
-    return Fragment::new(start, accept)
+fn bin_or(comp#: Compiler, a_start: i32, a_acc: i32, b_start: i32, b_acc: i32) {
+    auto start = comp#.alloc_state()
+    auto accept = comp#.alloc_state()
+    comp#.add_edge(start, NFAEdge::epsilon(a_start))
+    comp#.add_edge(start, NFAEdge::epsilon(b_start))
+    comp#.add_edge(a_acc, NFAEdge::epsilon(accept))
+    comp#.add_edge(b_acc, NFAEdge::epsilon(accept))
+    comp#.set_result(start, accept)
 }
 
-fn bin_cat(comp#: Compiler, a: Fragment, b: Fragment) -> Fragment {
-    comp#.add_edge(a.accept, NFAEdge::epsilon(b.start))
-    return Fragment::new(a.start, b.accept)
+fn bin_cat(comp#: Compiler, a_start: i32, a_acc: i32, b_start: i32, b_acc: i32) {
+    comp#.add_edge(a_acc, NFAEdge::epsilon(b_start))
+    comp#.set_result(a_start, b_acc)
 }
 
-fn star(comp#: Compiler, frag: Fragment) -> Fragment {
-    auto start = comp#.alloc_state(false)
-    auto accept = comp#.alloc_state(true)
-
-    comp#.add_edge(start, NFAEdge::epsilon(frag.start))
+fn star(comp#: Compiler, f_start: i32, f_acc: i32) {
+    auto start = comp#.alloc_state()
+    auto accept = comp#.alloc_state()
+    comp#.add_edge(start, NFAEdge::epsilon(f_start))
     comp#.add_edge(start, NFAEdge::epsilon(accept))
-    comp#.add_edge(frag.accept, NFAEdge::epsilon(frag.start))
-    comp#.add_edge(frag.accept, NFAEdge::epsilon(accept))
-
-    return Fragment::new(start, accept)
+    comp#.add_edge(f_acc, NFAEdge::epsilon(f_start))
+    comp#.add_edge(f_acc, NFAEdge::epsilon(accept))
+    comp#.set_result(start, accept)
 }
 
-fn plus(comp#: Compiler, frag: Fragment) -> Fragment {
-    auto accept = comp#.alloc_state(true)
-
-    comp#.add_edge(frag.accept, NFAEdge::epsilon(frag.start))
-    comp#.add_edge(frag.accept, NFAEdge::epsilon(accept))
-
-    return Fragment::new(frag.start, accept)
+fn plus(comp#: Compiler, f_start: i32, f_acc: i32) {
+    auto accept = comp#.alloc_state()
+    comp#.add_edge(f_acc, NFAEdge::epsilon(f_start))
+    comp#.add_edge(f_acc, NFAEdge::epsilon(accept))
+    comp#.set_result(f_start, accept)
 }
 
-fn optional(comp#: Compiler, frag: Fragment) -> Fragment {
-    auto start = comp#.alloc_state(false)
-    auto accept = comp#.alloc_state(true)
-
-    comp#.add_edge(start, NFAEdge::epsilon(frag.start))
+fn optional(comp#: Compiler, f_start: i32, f_acc: i32) {
+    auto start = comp#.alloc_state()
+    auto accept = comp#.alloc_state()
+    comp#.add_edge(start, NFAEdge::epsilon(f_start))
     comp#.add_edge(start, NFAEdge::epsilon(accept))
-    comp#.add_edge(frag.accept, NFAEdge::epsilon(accept))
-
-    return Fragment::new(start, accept)
+    comp#.add_edge(f_acc, NFAEdge::epsilon(accept))
+    comp#.set_result(start, accept)
 }
 
 // ==========================================
 // Recursive Descent Parser
 // ==========================================
 
-fn parse_alt(p#: Parser, comp#: Compiler) -> Fragment {
-    auto left = parse_concat(p, comp)
+fn parse_alt(p#: Parser, comp#: Compiler) {
+    parse_concat(p, comp)
     if p#.peek() == '|' as char {
+        auto left_start = comp.rstart
+        auto left_acc = comp.racc
         p#.advance()
-        auto right = parse_alt(p, comp)
-        return bin_or(comp, left, right)
+        parse_alt(p, comp)
+        auto right_start = comp.rstart
+        auto right_acc = comp.racc
+        bin_or(comp, left_start, left_acc, right_start, right_acc)
     }
-    return left
 }
 
-fn parse_concat(p#: Parser, comp#: Compiler) -> Fragment {
-    auto frag# = parse_piece(p, comp)
+fn parse_concat(p#: Parser, comp#: Compiler) {
+    parse_piece(p, comp)
     while !p#.is_done() && p#.peek() != '|' as char && p#.peek() != ')' as char {
-        auto right = parse_piece(p, comp)
-        frag = bin_cat(comp, frag, right)
+        auto left_start = comp.rstart
+        auto left_acc = comp.racc
+        parse_piece(p, comp)
+        auto right_start = comp.rstart
+        auto right_acc = comp.racc
+        bin_cat(comp, left_start, left_acc, right_start, right_acc)
     }
-    return frag
 }
 
-fn parse_piece(p#: Parser, comp#: Compiler) -> Fragment {
-    auto frag = parse_atom(p, comp)
-    if p#.is_done() { return frag }
-
+fn parse_piece(p#: Parser, comp#: Compiler) {
+    parse_atom(p, comp)
+    if p#.is_done() { return }
     auto c = p#.peek()
     if c == '*' as char {
         p#.advance()
-        return star(comp, frag)
-    }
-    if c == '+' as char {
+        star(comp, comp.rstart, comp.racc)
+    } else if c == '+' as char {
         p#.advance()
-        return plus(comp, frag)
-    }
-    if c == '?' as char {
+        plus(comp, comp.rstart, comp.racc)
+    } else if c == '?' as char {
         p#.advance()
-        return optional(comp, frag)
+        optional(comp, comp.rstart, comp.racc)
     }
-    return frag
 }
 
-fn parse_atom(p#: Parser, comp#: Compiler) -> Fragment {
+fn parse_atom(p#: Parser, comp#: Compiler) {
     if p#.is_done() {
-        auto s = comp#.alloc_state(true)
-        return Fragment::new(s, s)
+        auto s = comp#.alloc_state()
+        comp#.set_result(s, s)
+        return
     }
-
     auto c = p#.advance()
 
     if c == '^' as char {
-        auto s = comp#.alloc_state(true)
-        return Fragment::new(s, s)
+        auto s = comp#.alloc_state()
+        comp#.set_result(s, s)
+        return
     }
-
     if c == '$' as char {
-        auto s = comp#.alloc_state(true)
-        return Fragment::new(s, s)
+        auto s = comp#.alloc_state()
+        comp#.set_result(s, s)
+        return
     }
-
     if c == '.' as char {
-        auto s1 = comp#.alloc_state(false)
-        auto s2 = comp#.alloc_state(true)
+        auto s1 = comp#.alloc_state()
+        auto s2 = comp#.alloc_state()
         comp#.add_edge(s1, NFAEdge::any(s2))
-        return Fragment::new(s1, s2)
+        comp#.set_result(s1, s2)
+        return
     }
-
     if c == '(' as char {
-        auto frag = parse_alt(p, comp)
+        parse_alt(p, comp)
         p#.advance()
-        return frag
+        return
     }
-
     if c == '[' as char {
-        return parse_class(p, comp)
+        parse_class(p, comp)
+        return
     }
-
     if c == '\\' as char {
-        return parse_escape(p, comp)
+        parse_escape(p, comp)
+        return
     }
 
-    auto s1 = comp#.alloc_state(false)
-    auto s2 = comp#.alloc_state(true)
+    auto s1 = comp#.alloc_state()
+    auto s2 = comp#.alloc_state()
     comp#.add_edge(s1, NFAEdge::char_edge(c, s2))
-    return Fragment::new(s1, s2)
+    comp#.set_result(s1, s2)
 }
 
-fn parse_class(p#: Parser, comp#: Compiler) -> Fragment {
+// ==========================================
+// Char class builder (fills up to 4 ranges, NO Vec, NO bitset)
+//
+// [Workaround] Vec<i32> reads empty at runtime in tokac v0.9.6.
+// u64 bit shifts also broken.  Use direct i32 slot variables
+// to accumulate character ranges during parsing, then emit()
+// copies them straight into NFAEdge's 4 fixed range slots.
+// No heap allocation, no Vec, no bitshift ops.
+// ==========================================
+
+pub shape ClassBuilder (
+    n: i32,
+    r0l: i32, r0h: i32,
+    r1l: i32, r1h: i32,
+    r2l: i32, r2h: i32,
+    r3l: i32, r3h: i32,
+)
+
+impl ClassBuilder {
+    pub fn new() -> ClassBuilder {
+        return ClassBuilder(
+            n = 0,
+            r0l = CLASS_EMPTY, r0h = CLASS_EMPTY,
+            r1l = CLASS_EMPTY, r1h = CLASS_EMPTY,
+            r2l = CLASS_EMPTY, r2h = CLASS_EMPTY,
+            r3l = CLASS_EMPTY, r3h = CLASS_EMPTY,
+        )
+    }
+
+    pub fn add_single(self#, c: char) {
+        if self.n == 0 {
+            self.r0l = c as i32; self.r0h = c as i32
+            self.n = 1
+        } else if self.n == 1 {
+            self.r1l = c as i32; self.r1h = c as i32
+            self.n = 2
+        } else if self.n == 2 {
+            self.r2l = c as i32; self.r2h = c as i32
+            self.n = 3
+        } else if self.n == 3 {
+            self.r3l = c as i32; self.r3h = c as i32
+            self.n = 4
+        }
+        // n >= 4: silently drop (4-range limit)
+    }
+
+    pub fn add_range(self#, low: char, high: char) {
+        if self.n == 0 {
+            self.r0l = low as i32; self.r0h = high as i32
+            self.n = 1
+        } else if self.n == 1 {
+            self.r1l = low as i32; self.r1h = high as i32
+            self.n = 2
+        } else if self.n == 2 {
+            self.r2l = low as i32; self.r2h = high as i32
+            self.n = 3
+        } else if self.n == 3 {
+            self.r3l = low as i32; self.r3h = high as i32
+            self.n = 4
+        }
+        // n >= 4: silently drop (4-range limit)
+    }
+
+    pub fn emit(self, negated: bool, target: i32) -> NFAEdge {
+        return NFAEdge::class_edge(self.r0l, self.r0h, self.r1l, self.r1h,
+                                   self.r2l, self.r2h, self.r3l, self.r3h,
+                                   negated, target)
+    }
+}
+
+fn parse_class(p#: Parser, comp#: Compiler) {
+    auto cb# = ClassBuilder::new()
     auto negated# = false
-    auto ranges# = Vec<CharRange>::new()
 
     if p#.peek() == '^' as char {
         negated = true
@@ -354,65 +417,60 @@ fn parse_class(p#: Parser, comp#: Compiler) -> Fragment {
         if p#.peek() == '-' as char {
             p#.advance()
             if p#.peek() == ']' as char {
-                ranges#.push(CharRange::single(c1))
-                ranges#.push(CharRange::single('-' as char))
+                cb#.add_single(c1)
+                cb#.add_single('-' as char)
             } else {
                 auto c2 = p#.advance()
-                ranges#.push(CharRange(low = c1, high = c2))
+                cb#.add_range(c1, c2)
             }
         } else {
-            ranges#.push(CharRange::single(c1))
+            cb#.add_single(c1)
         }
     }
 
-    if !p#.is_done() {
-        p#.advance()
-    }
+    if !p#.is_done() { p#.advance() }
 
-    auto s1 = comp#.alloc_state(false)
-    auto s2 = comp#.alloc_state(true)
-    comp#.add_edge(s1, NFAEdge::class_edge(ranges, negated, s2))
-    return Fragment::new(s1, s2)
+    auto s1 = comp#.alloc_state()
+    auto s2 = comp#.alloc_state()
+    comp#.add_edge(s1, cb.emit(negated, s2))
+    comp#.set_result(s1, s2)
 }
 
-fn parse_escape(p#: Parser, comp#: Compiler) -> Fragment {
+fn parse_escape(p#: Parser, comp#: Compiler) {
     if p#.is_done() {
-        auto s = comp#.alloc_state(true)
-        return Fragment::new(s, s)
+        auto s = comp#.alloc_state()
+        comp#.set_result(s, s)
+        return
     }
 
     auto c = p#.advance()
-    auto ranges# = Vec<CharRange>::new()
+    auto cb# = ClassBuilder::new()
     auto negated# = false
 
     if c == 'd' as char {
-        ranges#.push(CharRange(low = '0' as char, high = '9' as char))
+        cb#.add_range('0' as char, '9' as char)
     } else if c == 'D' as char {
-        ranges#.push(CharRange(low = '0' as char, high = '9' as char))
+        cb#.add_range('0' as char, '9' as char)
         negated = true
     } else if c == 'w' as char {
-        ranges#.push(CharRange(low = 'a' as char, high = 'z' as char))
-        ranges#.push(CharRange(low = 'A' as char, high = 'Z' as char))
-        ranges#.push(CharRange(low = '0' as char, high = '9' as char))
-        ranges#.push(CharRange::single('_' as char))
+        cb#.add_range('a' as char, 'z' as char)
+        cb#.add_range('A' as char, 'Z' as char)
+        cb#.add_range('0' as char, '9' as char)
+        cb#.add_single('_' as char)
     } else if c == 'W' as char {
-        ranges#.push(CharRange(low = 'a' as char, high = 'z' as char))
-        ranges#.push(CharRange(low = 'A' as char, high = 'Z' as char))
-        ranges#.push(CharRange(low = '0' as char, high = '9' as char))
-        ranges#.push(CharRange::single('_' as char))
+        cb#.add_range('a' as char, 'z' as char)
+        cb#.add_range('A' as char, 'Z' as char)
+        cb#.add_range('0' as char, '9' as char)
+        cb#.add_single('_' as char)
         negated = true
     } else if c == 's' as char {
-        ranges#.push(CharRange::single(' ' as char))
-        ranges#.push(CharRange::single(9:char))
-        ranges#.push(CharRange::single(10:char))
-        ranges#.push(CharRange::single(13:char))
-        ranges#.push(CharRange::single(12:char))
+        cb#.add_range(9:char, 10:char)    // \t (9), \n (10)
+        cb#.add_range(12:char, 13:char)   // \f (12), \r (13)
+        cb#.add_single(' ' as char)       // space (32)
     } else if c == 'S' as char {
-        ranges#.push(CharRange::single(' ' as char))
-        ranges#.push(CharRange::single(9:char))
-        ranges#.push(CharRange::single(10:char))
-        ranges#.push(CharRange::single(13:char))
-        ranges#.push(CharRange::single(12:char))
+        cb#.add_range(9:char, 10:char)
+        cb#.add_range(12:char, 13:char)
+        cb#.add_single(' ' as char)
         negated = true
     } else {
         auto literal# = c
@@ -422,16 +480,17 @@ fn parse_escape(p#: Parser, comp#: Compiler) -> Fragment {
         else if c == 'f' as char { literal = 12:char }
         else if c == '0' as char { literal = 0:char }
 
-        auto s1 = comp#.alloc_state(false)
-        auto s2 = comp#.alloc_state(true)
+        auto s1 = comp#.alloc_state()
+        auto s2 = comp#.alloc_state()
         comp#.add_edge(s1, NFAEdge::char_edge(literal, s2))
-        return Fragment::new(s1, s2)
+        comp#.set_result(s1, s2)
+        return
     }
 
-    auto s1 = comp#.alloc_state(false)
-    auto s2 = comp#.alloc_state(true)
-    comp#.add_edge(s1, NFAEdge::class_edge(ranges, negated, s2))
-    return Fragment::new(s1, s2)
+    auto s1 = comp#.alloc_state()
+    auto s2 = comp#.alloc_state()
+    comp#.add_edge(s1, cb.emit(negated, s2))
+    comp#.set_result(s1, s2)
 }
 
 // ==========================================
@@ -439,10 +498,10 @@ fn parse_escape(p#: Parser, comp#: Compiler) -> Fragment {
 // ==========================================
 
 fn compile(pattern: view_str) -> Compiler {
-    auto comp# = Compiler::new()
     auto p# = Parser::new(pattern)
-    auto frag = parse_alt(p, comp)
-    return comp
+    auto c# = Compiler::new()
+    parse_alt(p, c)
+    return c
 }
 
 // ==========================================
@@ -490,49 +549,54 @@ fn epsilon_closure(comp: Compiler, state_set: Vec<i32>) -> Vec<i32> {
     return result
 }
 
-pub fn matches(comp: Compiler, text: view_str, start_state: i32) -> bool {
-    auto initial# = Vec<i32>::new()
-    initial#.push(start_state)
-    auto current# = epsilon_closure(comp, initial)
-
+// Substring search: try starting the NFA at each text position.
+// Returns true if accept_state is reachable from any starting position.
+pub fn matches(comp: Compiler, text: view_str, start_state: i32, accept_state: i32) -> bool {
     auto text_len = text.len()
-    auto pos# = 0:usize
-    while pos < text_len {
-        auto c_opt = text.at(pos)
-        if c_opt.is_none() { break }
-        auto c = c_opt.unwrap()
+    auto start_pos# = 0:usize
+    while start_pos < text_len {
+        auto initial# = Vec<i32>::new()
+        initial#.push(start_state)
+        auto current# = epsilon_closure(comp, initial)
 
-        auto next_set# = Vec<i32>::new()
+        auto pos# = start_pos
+        while pos < text_len {
+            auto c_opt = text.at(pos)
+            if c_opt.is_none() { break }
+            auto c = c_opt.unwrap()
 
-        auto i# = 0:usize
-        while i < current.len() {
-            auto state_idx = current.get(i) as usize
-            auto state = comp.states.get(state_idx)
+            auto next_set# = Vec<i32>::new()
+            auto i# = 0:usize
+            while i < current.len() {
+                auto state_idx = current.get(i) as usize
+                auto state = comp.states.get(state_idx)
 
-            auto j# = 0:usize
-            while j < state.edges.len() {
-                auto edge = state.edges.get(j)
-                if edge.kind != EDGE_EPSILON && edge.matches(c) {
-                    next_set#.push(edge.target)
+                auto j# = 0:usize
+                while j < state.edges.len() {
+                    auto edge = state.edges.get(j)
+                    if edge.kind != EDGE_EPSILON && edge.matches(c) {
+                        next_set#.push(edge.target)
+                    }
+                    j = j + 1
                 }
-                j = j + 1
+                i = i + 1
             }
-            i = i + 1
+
+            current = epsilon_closure(comp, next_set)
+            pos = pos + 1
         }
 
-        current = epsilon_closure(comp, next_set)
-        pos = pos + 1
-    }
-
-    auto k# = 0:usize
-    while k < current.len() {
-        auto state_idx = current.get(k) as usize
-        if comp.states.get(state_idx).is_accept {
-            return true
+        // Check if accept_state is in the final state set
+        auto k# = 0:usize
+        while k < current.len() {
+            if current.get(k) == accept_state {
+                return true
+            }
+            k = k + 1
         }
-        k = k + 1
-    }
 
+        start_pos = start_pos + 1
+    }
     return false
 }
 
@@ -543,15 +607,16 @@ pub fn matches(comp: Compiler, text: view_str, start_state: i32) -> bool {
 pub shape Regex (
     compiler: Compiler,
     start_state: i32,
+    accept_state: i32,
 )
 
 impl Regex {
     pub fn new(pattern: view_str) -> Regex {
         auto comp = compile(pattern)
-        return Regex(compiler = comp, start_state = 0)
+        return Regex(compiler = comp, start_state = comp.rstart, accept_state = comp.racc)
     }
 
     pub fn is_match(self, text: view_str) -> bool {
-        return matches(self.compiler, text, self.start_state)
+        return matches(self.compiler, text, self.start_state, self.accept_state)
     }
 }
